@@ -30,37 +30,81 @@ export const CarForm = ({ initialData }: CarFormProps) => {
 
   const MAX_SINGLE_MB = CAR_UPLOAD_SINGLE_MAX_MB;
   const MAX_TOTAL_MB = CAR_UPLOAD_TOTAL_MAX_MB;
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    // Pre-validate count + sizes before compression
+
+    // Reset the input so the same files can be re-selected if needed
+    e.target.value = '';
+
+    // Validate count: existing selected + new must not exceed limit
     if (selectedFiles.length + files.length > CAR_UPLOAD_MAX_FILES) {
-      toast.error(`Too many photos. Limit is ${CAR_UPLOAD_MAX_FILES}.`);
+      const remaining = CAR_UPLOAD_MAX_FILES - selectedFiles.length;
+      toast.error(`You can only add ${remaining} more photo(s). Maximum is ${CAR_UPLOAD_MAX_FILES}.`);
       return;
     }
-    // Pre-validate sizes before compression
-    for (const f of files) {
-      const mb = f.size / (1024 * 1024);
-      if (mb > MAX_SINGLE_MB) {
-        toast.error(`File ${f.name} is ${(mb).toFixed(1)}MB > ${MAX_SINGLE_MB}MB limit.`);
+
+    // Pre-validate individual file sizes before compression
+    const oversized = files.filter(f => f.size / (1024 * 1024) > 50); // reject files > 50MB raw (too big even for compression)
+    if (oversized.length > 0) {
+      toast.error(`${oversized.length} file(s) are too large (>50MB). Please use smaller images.`);
+      return;
+    }
+
+    // Compress images client-side (WebP output, batched to prevent OOM)
+    setIsCompressing(true);
+    setCompressionProgress({ done: 0, total: files.length, name: '' });
+    
+    try {
+      const compressed = await batchCompress(
+        files,
+        (done, total, name) => {
+          setCompressionProgress({ done, total, name });
+        },
+        { maxWidth: 1920, maxHeight: 1920, quality: 0.80 },
+        3 // compress 3 at a time to avoid memory issues
+      );
+
+      // Post-compression size validation
+      for (const f of compressed) {
+        const mb = f.size / (1024 * 1024);
+        if (mb > MAX_SINGLE_MB) {
+          toast.error(`File ${f.name} is still ${mb.toFixed(1)}MB after compression (limit: ${MAX_SINGLE_MB}MB). Try a smaller image.`);
+          setIsCompressing(false);
+          setCompressionProgress(null);
+          return;
+        }
+      }
+
+      // Check total size (existing + new)
+      const existingBytes = selectedFiles.reduce((a, f) => a + f.size, 0);
+      const newBytes = compressed.reduce((a, f) => a + f.size, 0);
+      const totalMB = (existingBytes + newBytes) / (1024 * 1024);
+      if (MAX_TOTAL_MB > 0 && totalMB > MAX_TOTAL_MB) {
+        toast.error(`Total size ${totalMB.toFixed(1)}MB exceeds ${MAX_TOTAL_MB}MB limit. Remove some images first.`);
+        setIsCompressing(false);
+        setCompressionProgress(null);
         return;
       }
+
+      // FIXED: Append to existing files instead of replacing
+      setSelectedFiles(prev => [...prev, ...compressed]);
+      const newPreviewUrls = compressed.map((file) => URL.createObjectURL(file));
+      setPreviewUrls((prev) => [...prev, ...newPreviewUrls]);
+
+      // Show compression summary
+      const originalMB = files.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+      const compressedMB = compressed.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+      const savings = originalMB > 0 ? ((1 - compressedMB / originalMB) * 100).toFixed(0) : '0';
+      toast.success(`${compressed.length} photo(s) compressed: ${originalMB.toFixed(1)}MB → ${compressedMB.toFixed(1)}MB (${savings}% saved)`);
+    } catch (err) {
+      console.error('Compression error:', err);
+      toast.error('Failed to compress images. Please try again with fewer or smaller images.');
+    } finally {
+      setIsCompressing(false);
+      setCompressionProgress(null);
     }
-    const combinedBytes = [...selectedFiles, ...files].reduce((a,f)=>a+f.size,0);
-    if (combinedBytes / (1024*1024) > MAX_TOTAL_MB) {
-      toast.error(`Total selected size exceeds ${MAX_TOTAL_MB}MB. Remove some images.`);
-      return;
-    }
-    setIsCompressing(true);
-    setCompressionProgress({done:0,total:files.length,name:''});
-    const compressed = await batchCompress(files, (done,total,name)=>{
-      setCompressionProgress({done,total,name});
-    }, { maxWidth: 1920, maxHeight: 1920, quality: 0.82 });
-    setIsCompressing(false);
-    setCompressionProgress(null);
-    setSelectedFiles(compressed);
-    const newPreviewUrls = compressed.map((file) => URL.createObjectURL(file));
-    setPreviewUrls((prev) => [...prev, ...newPreviewUrls]);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -89,35 +133,60 @@ export const CarForm = ({ initialData }: CarFormProps) => {
       router.push('/admin/cars');
       return;
     }
-    // Concurrent photo uploads with retry
+    // Concurrent photo uploads with retry + timeout
     setUploading(true);
-    toast.loading(`Uploading photos...`);
-    const results = await concurrentUpload(selectedFiles, async (file) => {
+    toast.loading(`Uploading ${selectedFiles.length} photos...`);
+    const results = await concurrentUpload(selectedFiles, async (file, signal) => {
       const fd = new FormData();
       fd.append('photo', file);
-      return await fetch(`/api/cars/${createdCar.id}/photos`, { method: 'POST', body: fd });
+      return await fetch(`/api/cars/${createdCar.id}/photos`, { method: 'POST', body: fd, signal });
     }, {
-      concurrency: 3,
-      retries: 2,
+      concurrency: 2,       // 2 parallel uploads for reliability
+      retries: 3,           // 3 retries per file
       baseDelayMs: 500,
+      timeoutMs: 60_000,    // 60s per file timeout
       onProgress: (p) => {
         setUploadProgress(p);
-        toast.message(`Uploading ${p.completed}/${p.total}`, { description: `${p.success} succeeded • ${p.failed} failed${p.currentFile?` • ${p.currentFile}`:''}` });
+        toast.loading(`Uploading ${p.completed}/${p.total} photos`, {
+          description: `${p.success} succeeded • ${p.failed} failed${p.currentFile ? ` • ${p.currentFile}` : ''}`
+        });
       }
     });
     toast.dismiss();
     setUploading(false);
+    setUploadProgress(null);
     const success = results.filter(r=>r.success).length;
     const failed = results.length - success;
-    if (failed === 0) toast.success('Car and photos uploaded successfully.');
-    else if (success === 0) toast.error('All photo uploads failed. Edit later to retry.');
+    if (failed === 0) toast.success(`Car created with all ${success} photos uploaded!`);
+    else if (success === 0) toast.error('All photo uploads failed. Edit the car later to retry.');
     else toast.warning(`${success} photos uploaded, ${failed} failed. You can retry in edit page.` as any);
     router.push('/admin/cars');
   };
 
+  // FIXED: removeImage now removes from both previewUrls AND selectedFiles
   const removeImage = (index: number) => {
+    // Determine if this is an existing URL or a newly selected file
+    const existingCount = initialData?.photoUrls?.length || 0;
+    
+    // Revoke object URL to free memory (blob URLs only)
+    const url = previewUrls[index];
+    if (url?.startsWith('blob:')) {
+      URL.revokeObjectURL(url);
+    }
+
+    // Remove from previews
     setPreviewUrls((prev) => prev.filter((_, i) => i !== index));
+    
+    // If it's a newly added file (index >= existing count), remove from selectedFiles too
+    if (index >= existingCount) {
+      const fileIndex = index - existingCount;
+      setSelectedFiles((prev) => prev.filter((_, i) => i !== fileIndex));
+    }
   };
+
+  // Calculate current stats for the info banner
+  const totalFiles = selectedFiles.length;
+  const totalSizeMB = selectedFiles.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
 
   return (
     <form ref={formRef} onSubmit={handleSubmit} className="space-y-6">
@@ -358,9 +427,18 @@ export const CarForm = ({ initialData }: CarFormProps) => {
         <div className="col-span-2 space-y-4">
           <h3 className="text-lg font-semibold">Photos</h3>
 
+          {/* Upload info banner */}
+          <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-sm text-blue-800">
+            <p className="font-medium">📸 Upload up to {CAR_UPLOAD_MAX_FILES} photos per car</p>
+            <p className="text-xs mt-1 text-blue-600">
+              Images are automatically compressed to WebP for fast uploads.
+              {totalFiles > 0 && ` Currently: ${totalFiles} photo(s), ${totalSizeMB.toFixed(1)}MB total.`}
+            </p>
+          </div>
+
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             {previewUrls.map((url, index) => (
-              <div key={index} className="relative">
+              <div key={index} className="relative group">
                 <div className="relative w-full h-32 rounded-lg overflow-hidden">
                   <Image
                     src={url}
@@ -376,17 +454,20 @@ export const CarForm = ({ initialData }: CarFormProps) => {
                 <button
                   type="button"
                   onClick={() => removeImage(index)}
-                  className="absolute top-2 right-2 bg-red-500 text-white rounded-full p-1 hover:bg-red-600"
+                  className="absolute top-2 right-2 bg-red-500 text-white rounded-full p-1 hover:bg-red-600 opacity-0 group-hover:opacity-100 transition-opacity"
                 >
                   ×
                 </button>
+                <span className="absolute bottom-1 left-1 bg-black/60 text-white text-[10px] px-1.5 py-0.5 rounded">
+                  {index + 1}
+                </span>
               </div>
             ))}
           </div>
 
           <div>
             <label className="block text-sm font-medium text-gray-700">
-              Add More Photos
+              Add Photos ({previewUrls.length}/{CAR_UPLOAD_MAX_FILES})
             </label>
             <input
               type="file"
@@ -394,16 +475,40 @@ export const CarForm = ({ initialData }: CarFormProps) => {
               multiple
               accept="image/*"
               onChange={handleFileChange}
+              disabled={isCompressing || uploading}
               className="mt-1 block w-full text-sm text-gray-500
                 file:mr-4 file:py-2 file:px-4
                 file:rounded-md file:border-0
                 file:text-sm file:font-semibold
                 file:bg-indigo-50 file:text-indigo-700
-                hover:file:bg-indigo-100"
+                hover:file:bg-indigo-100
+                disabled:opacity-50 disabled:cursor-not-allowed"
             />
+            {previewUrls.length >= CAR_UPLOAD_MAX_FILES && (
+              <p className="text-xs text-amber-600 mt-1">Maximum {CAR_UPLOAD_MAX_FILES} images reached.</p>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Compression progress */}
+      {isCompressing && compressionProgress && (
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 text-sm text-indigo-700">
+            <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+            </svg>
+            Compressing {compressionProgress.done}/{compressionProgress.total}: {compressionProgress.name}
+          </div>
+          <div className="w-full bg-gray-200 h-2 rounded overflow-hidden">
+            <div
+              className="h-full bg-indigo-400 transition-all"
+              style={{ width: `${(compressionProgress.done / compressionProgress.total) * 100}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="flex justify-end space-x-4">
         <button
@@ -416,7 +521,7 @@ export const CarForm = ({ initialData }: CarFormProps) => {
         <button
           type="submit"
           disabled={isSubmitting || isCompressing || uploading}
-          className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 border border-transparent rounded-md shadow-.sm hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50"
+          className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 border border-transparent rounded-md shadow-sm hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50"
         >
           {isCompressing
             ? `Compressing ${compressionProgress?.done || 0}/${compressionProgress?.total || 0}`
@@ -428,11 +533,16 @@ export const CarForm = ({ initialData }: CarFormProps) => {
         </button>
       </div>
       {uploadProgress && (
-        <div className="w-full bg-gray-200 h-2 rounded overflow-hidden">
-          <div
-            className="h-full bg-indigo-600 transition-all"
-            style={{ width: `${(uploadProgress.completed / uploadProgress.total) * 100}%` }}
-          />
+        <div className="space-y-1">
+          <div className="w-full bg-gray-200 h-2 rounded overflow-hidden">
+            <div
+              className="h-full bg-indigo-600 transition-all"
+              style={{ width: `${(uploadProgress.completed / uploadProgress.total) * 100}%` }}
+            />
+          </div>
+          <p className="text-xs text-gray-500 text-right">
+            {uploadProgress.success} uploaded • {uploadProgress.failed} failed • {uploadProgress.inFlight} in progress
+          </p>
         </div>
       )}
     </form>

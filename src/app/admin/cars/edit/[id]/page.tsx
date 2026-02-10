@@ -1,6 +1,6 @@
 "use client";
 import { useState, useEffect, useCallback } from "react";
-import { CAR_UPLOAD_SINGLE_MAX_MB, CAR_UPLOAD_TOTAL_MAX_MB } from "@/config/uploadLimits";
+import { CAR_UPLOAD_SINGLE_MAX_MB, CAR_UPLOAD_TOTAL_MAX_MB, CAR_UPLOAD_MAX_FILES } from "@/config/uploadLimits";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Save, XCircle, Car } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
@@ -248,7 +248,7 @@ export default function EditCarPage({ params }: PageProps) {
     setFormData(prev => ({ ...prev, [name]: value }));
   };
 
-  const MAX_PHOTOS = 25; // unified cap
+  const MAX_PHOTOS = CAR_UPLOAD_MAX_FILES; // centralized limit (34 images)
   const MAX_SINGLE_MB = CAR_UPLOAD_SINGLE_MAX_MB;
   const MAX_TOTAL_MB = CAR_UPLOAD_TOTAL_MAX_MB; // warn only
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -10,6 +10,8 @@ import { useRouter } from "next/navigation";
 import { toast, Toaster } from "sonner";
 import Image from "next/image";
 import { fetchAuthSession } from "aws-amplify/auth";
+import { batchCompress } from "@/lib/imageCompression";
+import { CAR_UPLOAD_MAX_FILES, CAR_UPLOAD_SINGLE_MAX_MB } from "@/config/uploadLimits";
 
 import { Form } from "@/components/ui/form";
 import { Button } from "@/components/ui/button";
@@ -172,6 +174,8 @@ const NewCar = () => {
   const [uploadedFiles, setUploadedFiles] = useState<File[]>([]); 
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [uploadingPhotos, setUploadingPhotos] = useState(false);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [compressionProgress, setCompressionProgress] = useState<{done:number,total:number,name:string}|null>(null);
   const [photoProgress, setPhotoProgress] = useState<{total:number;completed:number;success:number;failed:number;inFlight:number}>({ total:0, completed:0, success:0, failed:0, inFlight:0 });
 
   const moveFile = (from: number, to: number) => {
@@ -315,11 +319,57 @@ const NewCar = () => {
   };
 
   
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files?.length) {
-      const filesArray = Array.from(e.target.files);
-      // Append new files to existing (avoid losing existing order)
-      setUploadedFiles(prev => [...prev, ...filesArray]);
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files?.length) return;
+    const filesArray = Array.from(e.target.files);
+    e.target.value = ''; // reset input
+
+    // Enforce max file count
+    if (uploadedFiles.length + filesArray.length > CAR_UPLOAD_MAX_FILES) {
+      const remaining = CAR_UPLOAD_MAX_FILES - uploadedFiles.length;
+      toast.error(`You can only add ${remaining} more photo(s). Maximum is ${CAR_UPLOAD_MAX_FILES}.`);
+      return;
+    }
+
+    // Reject extremely large files before compression
+    const oversized = filesArray.filter(f => f.size / (1024 * 1024) > 50);
+    if (oversized.length > 0) {
+      toast.error(`${oversized.length} file(s) are too large (>50MB). Please use smaller images.`);
+      return;
+    }
+
+    // Compress images client-side (WebP, batched)
+    setIsCompressing(true);
+    setCompressionProgress({ done: 0, total: filesArray.length, name: '' });
+    try {
+      const compressed = await batchCompress(
+        filesArray,
+        (done, total, name) => setCompressionProgress({ done, total, name }),
+        { maxWidth: 1920, maxHeight: 1920, quality: 0.80 },
+        3
+      );
+
+      // Post-compression size check
+      for (const f of compressed) {
+        const mb = f.size / (1024 * 1024);
+        if (mb > CAR_UPLOAD_SINGLE_MAX_MB) {
+          toast.error(`${f.name} is ${mb.toFixed(1)}MB after compression (limit: ${CAR_UPLOAD_SINGLE_MAX_MB}MB).`);
+          return;
+        }
+      }
+
+      setUploadedFiles(prev => [...prev, ...compressed]);
+
+      const originalMB = filesArray.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+      const compressedMB = compressed.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+      const savings = originalMB > 0 ? ((1 - compressedMB / originalMB) * 100).toFixed(0) : '0';
+      toast.success(`${compressed.length} photo(s) compressed: ${originalMB.toFixed(1)}MB → ${compressedMB.toFixed(1)}MB (${savings}% saved)`);
+    } catch (err) {
+      console.error('Compression error:', err);
+      toast.error('Failed to compress images. Try fewer or smaller images.');
+    } finally {
+      setIsCompressing(false);
+      setCompressionProgress(null);
     }
   };
 
@@ -399,8 +449,9 @@ const NewCar = () => {
 
       // Concurrent photo uploads with retries & progress
       if (photoFiles.length) {
-        const CONCURRENCY = 4; // upload in batches of 4
-        const RETRIES = 2; // retry per file
+        const CONCURRENCY = 2; // 2 parallel for reliability with many files
+        const RETRIES = 3; // retry per file
+        const TIMEOUT_MS = 60_000; // 60s per file
         setUploadingPhotos(true);
         setPhotoProgress({ total: photoFiles.length, completed:0, success:0, failed:0, inFlight:0 });
 
@@ -409,13 +460,26 @@ const NewCar = () => {
 
         const uploadOne = async (file: File): Promise<boolean> => {
           for (let attempt=0; attempt<=RETRIES; attempt++) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
             try {
               const fdPhoto = new FormData(); fdPhoto.append('photo', file);
-              const r = await fetch(`/api/cars/${createdCar.id}/photos`, { method:'POST', headers: { 'Authorization': `Bearer ${idToken}` }, body: fdPhoto });
+              const r = await fetch(`/api/cars/${createdCar.id}/photos`, {
+                method:'POST',
+                headers: { 'Authorization': `Bearer ${idToken}` },
+                body: fdPhoto,
+                signal: controller.signal
+              });
+              clearTimeout(timer);
               if (r.ok) return true;
-              // read error (optional)
               try { await r.json(); } catch {}
-            } catch {}
+            } catch {
+              clearTimeout(timer);
+            }
+            // Exponential backoff with jitter before retry
+            if (attempt < RETRIES) {
+              await new Promise(r => setTimeout(r, 500 * Math.pow(2, attempt) + Math.random() * 200));
+            }
           }
           return false;
         };

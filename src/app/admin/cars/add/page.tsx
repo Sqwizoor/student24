@@ -3,7 +3,8 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Save, Plus, XCircle, Car } from "lucide-react";
 import { concurrentUpload } from "@/lib/concurrentUploads";
-import { CAR_UPLOAD_SINGLE_MAX_MB, CAR_UPLOAD_TOTAL_MAX_MB } from "@/config/uploadLimits";
+import { batchCompress } from "@/lib/imageCompression";
+import { CAR_UPLOAD_SINGLE_MAX_MB, CAR_UPLOAD_TOTAL_MAX_MB, CAR_UPLOAD_MAX_FILES } from "@/config/uploadLimits";
 import { configureAdminAuth, fetchAuthSession } from "../../../admin/adminAuth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,6 +29,8 @@ export default function AddCarPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{total:number;completed:number;success:number;failed:number;inFlight:number;currentFile?:string}|null>(null);
   const [uploading, setUploading] = useState(false);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [compressionProgress, setCompressionProgress] = useState<{done:number,total:number,name:string}|null>(null);
 
   
   const [formData, setFormData] = useState({
@@ -98,8 +101,8 @@ export default function AddCarPage() {
     setNewFeature("");
   };
 
-  // Central photo cap for admin add flow (explicitly 25 per business request)
-  const MAX_PHOTOS = 25; // Do not raise without confirming UI layout & performance
+  // Central photo cap for admin add flow (sourced from centralized config)
+  const MAX_PHOTOS = CAR_UPLOAD_MAX_FILES;
 
   
   useEffect(() => {
@@ -240,58 +243,83 @@ const MAX_SINGLE_FILE_MB = CAR_UPLOAD_SINGLE_MAX_MB; // matches server (currentl
 // Use server total cap; if you want to completely disable client total enforcement set this to 0.
 const MAX_TOTAL_MB = CAR_UPLOAD_TOTAL_MAX_MB; // currently 400MB (ample for 25 compressed images)
 
-const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>): void => {
+const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
   if (!e.target.files) return;
   const newlySelected = Array.from(e.target.files);
+  e.target.value = ''; // reset input
 
-  // Filter invalid types & oversize
+  // Filter invalid types & reject extremely large files (>50MB before compression)
   const valid: File[] = [];
   newlySelected.forEach(f => {
-    const sizeMb = f.size / (1024 * 1024);
     if (!f.type.startsWith('image/')) {
       toast.error(`${f.name}: not an image – skipped`);
       return;
     }
-    if (sizeMb > MAX_SINGLE_FILE_MB) {
-      toast.error(`${f.name}: ${sizeMb.toFixed(1)}MB > ${MAX_SINGLE_FILE_MB}MB limit – skipped`);
+    if (f.size / (1024 * 1024) > 50) {
+      toast.error(`${f.name}: too large (>50MB) – skipped`);
       return;
     }
     valid.push(f);
   });
 
-  // Merge unique by name+size
-  const merged: File[] = [];
-  const seen = new Set<string>();
-  [...photoFiles, ...valid].forEach(f => {
-    const key = `${f.name}-${f.size}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(f);
-    }
-  });
+  if (!valid.length) return;
 
   // Enforce photo count limit
-  let finalList = merged;
-  if (merged.length > MAX_PHOTOS) {
-    finalList = merged.slice(0, MAX_PHOTOS);
-    const rejected = merged.length - MAX_PHOTOS;
-    toast.error(`Photo cap ${MAX_PHOTOS}: trimmed ${rejected} excess.`);
-  }
-
-  // Previously we trimmed images when total size exceeded a low (120MB) client cap, which caused
-  // only ~16 images to remain for larger originals. We now only WARN and keep all selections up to MAX_PHOTOS.
-  if (MAX_TOTAL_MB > 0) {
-    const totalBytes = finalList.reduce((sum, f) => sum + f.size, 0);
-    const totalMb = totalBytes / (1024 * 1024);
-    if (totalMb > MAX_TOTAL_MB) {
-      toast.warning(`Total selected ≈${totalMb.toFixed(1)}MB exceeds recommended ${MAX_TOTAL_MB}MB. Uploads may be slower.` as any);
-      // No trimming: server will still enforce its hard limits; user explicitly wants all 25.
+  if (photoFiles.length + valid.length > MAX_PHOTOS) {
+    const remaining = MAX_PHOTOS - photoFiles.length;
+    if (remaining <= 0) {
+      toast.error(`Maximum ${MAX_PHOTOS} images reached.`);
+      return;
     }
+    toast.error(`Only adding ${remaining} of ${valid.length} photos (cap: ${MAX_PHOTOS}).`);
+    valid.splice(remaining);
   }
 
-  setPhotoFiles(finalList);
-  toast.success(`Selected ${finalList.length} image${finalList.length!==1?'s':''} (≈${(finalList.reduce((s,f)=>s+f.size,0)/(1024*1024)).toFixed(1)}MB).`);
-  e.target.value = ""; // allow re-select same files
+  // Compress images client-side (WebP output, batched to prevent OOM)
+  setIsCompressing(true);
+  setCompressionProgress({ done: 0, total: valid.length, name: '' });
+  try {
+    const compressed = await batchCompress(
+      valid,
+      (done, total, name) => setCompressionProgress({ done, total, name }),
+      { maxWidth: 1920, maxHeight: 1920, quality: 0.80 },
+      3
+    );
+
+    // Post-compression size check
+    for (const f of compressed) {
+      const mb = f.size / (1024 * 1024);
+      if (mb > MAX_SINGLE_FILE_MB) {
+        toast.error(`${f.name}: ${mb.toFixed(1)}MB after compression > ${MAX_SINGLE_FILE_MB}MB – skipped`);
+        continue;
+      }
+    }
+
+    // Merge with existing (dedupe by name+size)
+    const merged: File[] = [];
+    const seen = new Set<string>();
+    [...photoFiles, ...compressed].forEach(f => {
+      const key = `${f.name}-${f.size}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(f);
+      }
+    });
+
+    const finalList = merged.slice(0, MAX_PHOTOS);
+    setPhotoFiles(finalList);
+
+    const originalMB = valid.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+    const compressedMB = compressed.reduce((a, f) => a + f.size, 0) / (1024 * 1024);
+    const savings = originalMB > 0 ? ((1 - compressedMB / originalMB) * 100).toFixed(0) : '0';
+    toast.success(`${compressed.length} photo(s) compressed: ${originalMB.toFixed(1)}MB → ${compressedMB.toFixed(1)}MB (${savings}% saved)`);
+  } catch (err) {
+    console.error('Compression error:', err);
+    toast.error('Failed to compress images. Try fewer or smaller images.');
+  } finally {
+    setIsCompressing(false);
+    setCompressionProgress(null);
+  }
 };
 
   
@@ -373,20 +401,22 @@ const handleSubmit = async (e: React.FormEvent<HTMLFormElement>): Promise<void> 
           return;
         }
 
-        // Step 2: concurrent photo uploads with retry
+        // Step 2: concurrent photo uploads with retry + timeout
         setUploading(true);
-        const results = await concurrentUpload(photoFiles, async (file) => {
+        const results = await concurrentUpload(photoFiles, async (file, signal) => {
           const fdPhoto = new FormData();
           fdPhoto.append('photo', file);
           return await fetch(`/api/cars/${created.id}/photos`, {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}` },
-            body: fdPhoto
+            body: fdPhoto,
+            signal
           });
         }, {
-          concurrency: 3,
-          retries: 2,
+          concurrency: 2,
+          retries: 3,
           baseDelayMs: 500,
+          timeoutMs: 60_000,
           onProgress: (p) => setUploadProgress(p)
         });
         setUploading(false);

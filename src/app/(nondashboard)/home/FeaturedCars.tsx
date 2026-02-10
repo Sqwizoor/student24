@@ -1,6 +1,5 @@
 "use client";
 import React, { useState } from "react";
-import { motion } from "framer-motion";
 import { Car, Camera, Gauge, Cog } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
@@ -44,11 +43,8 @@ const FeaturedCars = () => {
     return (
       <section className="py-16 bg-white dark:bg-gray-900">
         <div className="container mx-auto px-4">
-          <div className="text-center mb-12">
-            <h2 className="text-3xl md:text-4xl font-bold text-gray-900 dark:text-white mb-4">All Cars</h2>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} />)}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            {Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} />)}
           </div>
         </div>
       </section>
@@ -56,7 +52,6 @@ const FeaturedCars = () => {
   }
 
   if (isError) {
-    // Attempt to extract more detail for troubleshooting production issue
     const err: any = error;
     const status = err?.status ?? err?.originalStatus;
     const message = typeof err?.data === 'string' ? err.data : (err?.data?.message || err?.error || 'Unknown error');
@@ -64,10 +59,9 @@ const FeaturedCars = () => {
       <section className="py-16 bg-white dark:bg-gray-900">
         <div className="container mx-auto px-4">
           <div className="text-center">
-            <h2 className="text-3xl md:text-4xl font-bold text-gray-900 dark:text-white mb-4">All Cars</h2>
-            <p className="text-lg text-gray-600 dark:text-gray-300 mb-4">Sorry, we couldn't load the cars at this time.</p>
+            <p className="text-lg text-gray-600 dark:text-gray-300 mb-4">Sorry, we couldn&apos;t load the cars at this time.</p>
             <div className="max-w-xl mx-auto text-left text-xs bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-md p-4 mb-6 text-red-700 dark:text-red-300">
-              <p className="font-semibold mb-1">Debug Info (remove after fixing):</p>
+              <p className="font-semibold mb-1">Debug Info:</p>
               <p>Status: {status ?? 'N/A'}</p>
               <p className="break-all">Message: {message}</p>
             </div>
@@ -76,7 +70,7 @@ const FeaturedCars = () => {
                 Retry
               </Button>
               <Button onClick={handleViewAllCars} className="bg-[#00A211] hover:brightness-110 text-white px-8 py-3">
-                <Car size={20} className="mr-2" /> View All Cars
+                <Car size={20} className="mr-2" /> Browse Cars
               </Button>
             </div>
           </div>
@@ -100,14 +94,12 @@ const FeaturedCars = () => {
   return (
   <section id="all-cars-section" className="py-16 bg-white dark:bg-gray-900">
       <div className="container mx-auto px-4">
-        <motion.div initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} transition={{ duration: 0.6 }} viewport={{ once: true }} className="text-center mb-12">
-          <h2 className="text-3xl md:text-4xl font-bold text-gray-900 dark:text-white mb-4">All Cars</h2>
-        </motion.div>
 
   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-          {paginatedCars.map((car: any, index: number) => (
-            <motion.div key={car.id} initial={{ opacity: 0, y: 30 }} whileInView={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, delay: index * 0.1 }} viewport={{ once: true }}
-              className="group bg-white dark:bg-gray-800 rounded-2xl border border-gray-200/80 dark:border-gray-700 overflow-hidden hover:shadow-xl hover:border-[#00A211]/50 transition-all duration-300 cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00A211]/40"
+          {paginatedCars.map((car: any) => (
+            <div
+              key={car.id}
+              className="group bg-white dark:bg-gray-800 rounded-2xl border border-gray-200/80 dark:border-gray-700 overflow-hidden hover:shadow-xl hover:border-[#00A211]/50 transition-shadow duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#00A211]/40"
               onClick={() => router.push(`/cars/${car.id}`)}
               role="button"
               tabIndex={0}
@@ -115,8 +107,15 @@ const FeaturedCars = () => {
               aria-label={`View details for ${car.year} ${car.make} ${car.model}`}
             >
               <div className="relative aspect-[16/9] bg-gray-100 dark:bg-gray-700">
-                <Image src={Array.isArray(car.photoUrls) && car.photoUrls.length > 0 ? car.photoUrls[0] : "/placeholder.jpg"} alt={`${car.make} ${car.model}`} fill sizes="(min-width: 1024px) 33vw, (min-width: 768px) 50vw, 100vw" className="object-cover" />
-                {Array.isArray(car.photoUrls) && car.photoUrls.length > 0 && (
+                <Image
+                  src={Array.isArray(car.photoUrls) && car.photoUrls.length > 0 ? car.photoUrls[0] : "/placeholder.jpg"}
+                  alt={`${car.make} ${car.model}`}
+                  fill
+                  sizes="(min-width: 1280px) 25vw, (min-width: 1024px) 33vw, (min-width: 768px) 50vw, 100vw"
+                  className="object-cover"
+                  loading="lazy"
+                />
+                {Array.isArray(car.photoUrls) && car.photoUrls.length > 1 && (
                   <div className="absolute bottom-3 right-3 flex items-center gap-1 bg-black/60 text-white px-2 py-1 rounded-md text-xs">
                     <Camera size={14} /> {car.photoUrls.length}
                   </div>
@@ -152,13 +151,13 @@ const FeaturedCars = () => {
                   </Button>
                 </div>
               </div>
-            </motion.div>
+            </div>
           ))}
         </div>
 
         {/* Pagination Controls */}
         {allCars.length > pageSize && (
-          <motion.div initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} transition={{ duration: 0.4, delay: 0.1 }} viewport={{ once: true }} className="mt-12 flex flex-col items-center gap-4">
+          <div className="mt-12 flex flex-col items-center gap-4">
             <div className="flex flex-wrap justify-center gap-2">
               <Button
                 variant="outline"
@@ -167,7 +166,6 @@ const FeaturedCars = () => {
                 onClick={() => goToPage(currentPage - 1)}
               >Prev</Button>
               {Array.from({ length: totalPages }).slice(0, 8).map((_, i) => {
-                // If many pages, show first 3, current +/-1, and last page with ellipses
                 const pageNumber = i + 1;
                 if (totalPages > 8) {
                   const shouldShow = pageNumber <= 2 || pageNumber === totalPages || Math.abs(pageNumber - currentPage) <= 1;
@@ -198,7 +196,7 @@ const FeaturedCars = () => {
             <Button size="sm" onClick={handleViewAllCars} className="bg-[#00A211] hover:brightness-110 text-white px-6">
               <Car size={16} className="mr-2" /> Full Inventory
             </Button>
-          </motion.div>
+          </div>
         )}
       </div>
 
